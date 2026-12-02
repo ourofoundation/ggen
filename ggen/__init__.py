@@ -49,6 +49,21 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "check_dynamical_stability": (".phonons", "check_dynamical_stability"),
     "find_first_stable_candidate": (".phonons", "find_first_stable_candidate"),
     "select_stable_candidate": (".phonons", "select_stable_candidate"),
+    # ggen.prototypes — prototype catalog & proposer
+    "PrototypeCatalog": (".prototypes", "PrototypeCatalog"),
+    "build_catalog_from_dbs": (".prototypes", "build_catalog_from_dbs"),
+    # ggen.manipulate — symmetry-aware cell manipulation generators
+    "enumerate_substitutions": (".manipulate", "enumerate_substitutions"),
+    "enumerate_interstitials": (".manipulate", "enumerate_interstitials"),
+    "enumerate_site_swaps": (".manipulate", "enumerate_site_swaps"),
+    "find_interstitial_voids": (".manipulate", "find_interstitial_voids"),
+    "rattle_and_strain": (".manipulate", "rattle_and_strain"),
+    "supercell_variants": (".manipulate", "supercell_variants"),
+    # ggen.classify — structural quality & false-positive classifier
+    "classify_structure": (".classify", "classify_structure"),
+    "parent_lattice_atoms": (".classify", "parent_lattice_atoms"),
+    "lattice_occupancy": (".classify", "lattice_occupancy"),
+    "volume_anomaly": (".classify", "volume_anomaly"),
 }
 
 

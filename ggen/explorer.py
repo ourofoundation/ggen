@@ -31,7 +31,8 @@ from pymatgen.io.cif import CifWriter
 
 from .calculator import RSS_LIMIT_MB, get_orb_calculator, rss_mb
 from .colors import Colors
-from .ggen import _MIN_RELAX_BATCH_ATOMS, GGen
+from .ggen import _MIN_RELAX_BATCH_ATOMS, GGen, _centring_multiple
+from .priors import rank_stoichiometries
 
 # Import for type hints only to avoid circular imports
 from typing import TYPE_CHECKING
@@ -79,6 +80,7 @@ def _generate_structure_worker(args: Dict[str, Any]) -> Dict[str, Any]:
     random_seed = args["random_seed"]
     optimization_max_steps = args.get("optimization_max_steps", 400)
     optimization_optimizer = args.get("optimization_optimizer", "fire")
+    use_prototypes = args.get("use_prototypes", False)
 
     # Build formula string
     formula = "".join(
@@ -105,6 +107,8 @@ def _generate_structure_worker(args: Dict[str, Any]) -> Dict[str, Any]:
             crystal_systems=crystal_systems,
             refine_symmetry=not preserve_symmetry,
             preserve_symmetry=preserve_symmetry,
+            multi_z=False,
+            use_prototypes=use_prototypes,
             optimization_max_steps=optimization_max_steps,
             optimization_optimizer=optimization_optimizer,
             serialize_output=False,
@@ -945,6 +949,173 @@ class ChemistryExplorer:
                 C = Colors
                 print(f"{C.YELLOW}⚠ failed{C.RESET}")
 
+    def _refine_near_hull_candidates(
+        self,
+        candidates: List[CandidateResult],
+        structures_dir: Path,
+        conn: sqlite3.Connection,
+        *,
+        e_hull_cutoff: float = 0.10,
+        max_compositions: int = 8,
+        variants_per_candidate: int = 8,
+        optimization_max_steps: int = 400,
+        optimization_optimizer: str = "fire",
+        relax_batch_atoms: int = 4000,
+        keep_structures_in_memory: bool = False,
+    ) -> int:
+        """Stage 2 adaptive refinement for near-hull candidates.
+
+        Takes the lowest-``e_above_hull`` candidates within ``e_hull_cutoff``
+        (eV/atom), generates symmetry-distinct site swaps, symmetry-breaking
+        rattles/strains, and small supercell variants, relaxes them all in one
+        streaming GPU batch, and adopts any lower-energy structure found.
+
+        Returns the number of candidates whose energy improved.
+        """
+        from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+        from .manipulate import (
+            enumerate_site_swaps,
+            rattle_and_strain,
+            supercell_variants,
+        )
+
+        # Pick best candidate per reduced formula within e_hull_cutoff
+        eligible: List[Tuple[float, CandidateResult]] = []
+        for cand in candidates:
+            if not cand.is_valid:
+                continue
+            ehull = cand.generation_metadata.get("e_above_hull")
+            if ehull is None or np.isnan(ehull) or ehull > e_hull_cutoff:
+                continue
+            eligible.append((float(ehull), cand))
+        if not eligible:
+            return 0
+
+        eligible.sort(key=lambda item: (item[0], item[1].energy_per_atom))
+        seen_formulas: set[str] = set()
+        targets: List[CandidateResult] = []
+        for _, cand in eligible:
+            if cand.formula in seen_formulas:
+                continue
+            seen_formulas.add(cand.formula)
+            targets.append(cand)
+            if len(targets) >= max_compositions:
+                break
+
+        # Build refinement variants for each target candidate
+        target_batches: List[Tuple[CandidateResult, List[Any]]] = []
+        for idx, cand in enumerate(targets):
+            struct = cand.get_structure()
+            if struct is None:
+                continue
+            seed = (
+                None
+                if self.random_seed is None
+                else int(self.random_seed) + 10_000 + idx
+            )
+            n_swaps = max(1, variants_per_candidate // 3)
+            n_rattle = max(1, variants_per_candidate // 3)
+            n_super = max(1, variants_per_candidate - n_swaps - n_rattle)
+
+            variants = []
+            if len(struct.composition.elements) >= 2:
+                variants.extend(
+                    enumerate_site_swaps(struct, max_structures=n_swaps)
+                )
+            variants.extend(
+                rattle_and_strain(struct, n_variants=n_rattle, seed=seed)
+            )
+            variants.extend(
+                supercell_variants(
+                    struct,
+                    max_atoms=min(32, max(16, len(struct) * 2)),
+                    max_structures=n_super,
+                    seed=seed,
+                )
+            )
+            variants = variants[:variants_per_candidate]
+            if variants:
+                target_batches.append((cand, variants))
+
+        if not target_batches:
+            return 0
+
+        logger.info(
+            "Stage 2 hull refinement: relaxing %d variants across %d near-hull phases",
+            sum(len(v) for _, v in target_batches),
+            len(target_batches),
+        )
+
+        # Stream all variants through one GPU batch
+        improved = 0
+        try:
+            stream_results = dict(
+                self.ggen.relax_stream(
+                    ([v.to_ase() for v in variants] for _, variants in target_batches),
+                    max_steps=optimization_max_steps,
+                    fmax=0.01,
+                    optimization_optimizer=optimization_optimizer,
+                    batch_atoms=relax_batch_atoms,
+                )
+            )
+        except Exception as e:
+            logger.warning("Stage 2 hull refinement failed: %s", e)
+            return 0
+
+        for group_idx, (cand, variants) in enumerate(target_batches):
+            relaxed_list = stream_results.get(group_idx) or []
+            best_epa = cand.energy_per_atom
+            best_hit = None
+            for var, res in zip(variants, relaxed_list):
+                if res is None or not np.isfinite(res[1]):
+                    continue
+                struct, energy, steps, fmax = res
+                epa = float(energy) / max(len(struct), 1)
+                if epa < best_epa - 1e-4:
+                    best_epa = epa
+                    best_hit = (var, struct, float(energy), steps, fmax)
+
+            if best_hit is None:
+                continue
+
+            var, new_struct, new_energy, new_steps, new_fmax = best_hit
+            delta_mev = (cand.energy_per_atom - best_epa) * 1000.0
+            try:
+                spg = SpacegroupAnalyzer(new_struct, symprec=0.1)
+                new_sg_num = int(spg.get_space_group_number())
+                new_sg_sym = str(spg.get_space_group_symbol())
+            except Exception:
+                new_sg_num = cand.space_group_number
+                new_sg_sym = cand.space_group_symbol
+
+            logger.info(
+                "Refined %s via %s: %.4f -> %.4f eV/atom (%.1f meV/atom lower, SG %s -> %s)",
+                cand.formula,
+                var.source,
+                cand.energy_per_atom,
+                best_epa,
+                delta_mev,
+                cand.space_group_symbol,
+                new_sg_sym,
+            )
+
+            cand.structure = new_struct
+            cand.total_energy = new_energy
+            cand.energy_per_atom = best_epa
+            cand.num_atoms = len(new_struct)
+            cand.space_group_number = new_sg_num
+            cand.space_group_symbol = new_sg_sym
+            cand.generation_metadata["refined_by"] = var.source
+            cand.generation_metadata["refinement_gain_mev"] = round(delta_mev, 2)
+            cand.cif_path = self._save_structure_cif(cand, structures_dir)
+            self._save_candidate(conn, cand)
+            if not keep_structures_in_memory:
+                cand.clear_structure()
+            improved += 1
+
+        return improved
+
     def _backfill_stability_for_hull_entries(
         self,
         candidates: List[CandidateResult],
@@ -1044,6 +1215,7 @@ class ChemistryExplorer:
         symmetry_bias: float = 0.0,
         crystal_systems: Optional[List[str]] = None,
         space_group: Optional[int] = None,
+        use_prototypes: bool = False,
     ) -> Dict[str, Any]:
         """Generate candidate structures for a stoichiometry (CPU-only).
 
@@ -1067,6 +1239,7 @@ class ChemistryExplorer:
             is None,  # Disable multi if specific SG given
             symmetry_bias=symmetry_bias,
             crystal_systems=crystal_systems,
+            use_prototypes=use_prototypes,
         )
 
     def _relax_and_select_for_stoichiometry(
@@ -1336,6 +1509,7 @@ class ChemistryExplorer:
                         crystal_systems=None,  # Allow all crystal systems
                         refine_symmetry=not preserve_symmetry,
                         preserve_symmetry=preserve_symmetry,
+                        multi_z=False,
                         show_progress=show_progress,
                         optimization_max_steps=optimization_max_steps,
                         optimization_optimizer=optimization_optimizer,
@@ -1522,6 +1696,7 @@ class ChemistryExplorer:
         phonon_supercell: Tuple[int, int, int] = (2, 2, 2),
         optimization_max_steps: int = 400,
         optimization_optimizer: str = "fire",
+        use_prototypes: bool = False,
     ) -> Tuple[List[CandidateResult], int, int]:
         """Generate structures in parallel using ProcessPoolExecutor.
 
@@ -1542,6 +1717,7 @@ class ChemistryExplorer:
                     "random_seed": self.random_seed,
                     "optimization_max_steps": optimization_max_steps,
                     "optimization_optimizer": optimization_optimizer,
+                    "use_prototypes": use_prototypes,
                 }
             )
 
@@ -1876,6 +2052,7 @@ class ChemistryExplorer:
         optimization_optimizer: str,
         relax_batch_atoms: int,
         generation_workers: int,
+        use_prototypes: bool = False,
     ) -> Tuple[int, int, Dict[str, float]]:
         """Explore compound stoichiometries through the streaming pipeline.
 
@@ -1891,6 +2068,7 @@ class ChemistryExplorer:
                 "multi_spacegroup": space_group is None,
                 "symmetry_bias": symmetry_bias,
                 "crystal_systems": crystal_systems,
+                "use_prototypes": use_prototypes,
             },
             optimization_max_steps=optimization_max_steps,
             optimization_optimizer=optimization_optimizer,
@@ -2037,6 +2215,10 @@ class ChemistryExplorer:
         relax_batch_atoms: Optional[Union[int, str]] = "auto",
         generation_workers: int = 2,
         deadline: Optional[float] = None,
+        use_prototypes: bool = False,
+        refine_hull: bool = False,
+        refine_cutoff_mev: float = 100.0,
+        refine_variants: int = 8,
     ) -> ExplorationResult:
         """Explore a chemical system by generating candidate structures.
 
@@ -2310,12 +2492,13 @@ class ChemistryExplorer:
                 )
 
         # Filter stoichiometries by space group compatibility if specified.
-        # enumerate_stoichiometries now returns versions at Z=1,2,4,8 for each
-        # composition ratio, so we just need to check exact counts.
+        # Scale primitive counts by the group's centring multiple (e.g. 2 for I/C/A,
+        # 4 for F, 3 for R) so primitive cells compatible with centred groups pass.
         if space_group is not None:
             from pyxtal.symmetry import Group
 
             group = Group(space_group, dim=3)
+            cell_multiple = _centring_multiple(group)
             original_count = len(stoichiometries)
 
             # Cache: map from tuple(counts) -> bool for already-checked counts
@@ -2331,7 +2514,9 @@ class ChemistryExplorer:
                         compatible_stoichs.append(stoich)
                     continue
 
-                is_compatible, _ = group.check_compatible(list(counts))
+                is_compatible, _ = group.check_compatible(
+                    [c * cell_multiple for c in counts]
+                )
                 compatibility_cache[counts] = is_compatible
                 if is_compatible:
                     compatible_stoichs.append(stoich)
@@ -2345,12 +2530,14 @@ class ChemistryExplorer:
                 )
 
         if max_stoichiometries and len(stoichiometries) > max_stoichiometries:
-            # Randomly sample stoichiometries. A per-call generator keeps the
-            # subset the same for every seeded explore of the same system.
-            indices = np.random.default_rng(self.random_seed).choice(
-                len(stoichiometries), size=max_stoichiometries, replace=False
+            # Rank stoichiometries by chemical/structural prior (simple ratios,
+            # charge balance for ionic systems, common structure types) rather
+            # than discarding simple stoichiometries via uniform random truncation.
+            stoichiometries = rank_stoichiometries(
+                stoichiometries,
+                max_count=max_stoichiometries,
+                rng=np.random.default_rng(self.random_seed),
             )
-            stoichiometries = [stoichiometries[i] for i in indices]
 
         logger.info(f"Exploring {len(stoichiometries)} stoichiometries")
 
@@ -2436,6 +2623,7 @@ class ChemistryExplorer:
                     phonon_supercell=phonon_supercell,
                     optimization_max_steps=optimization_max_steps,
                     optimization_optimizer=optimization_optimizer,
+                    use_prototypes=use_prototypes,
                 )
             elif relax_batch_atoms and optimize and not preserve_symmetry:
                 (
@@ -2463,6 +2651,7 @@ class ChemistryExplorer:
                     optimization_optimizer=optimization_optimizer,
                     relax_batch_atoms=relax_batch_atoms,
                     generation_workers=generation_workers,
+                    use_prototypes=use_prototypes,
                 )
                 stage_timings.update(pooled_timings)
             else:
@@ -2482,6 +2671,7 @@ class ChemistryExplorer:
                         symmetry_bias=symmetry_bias,
                         crystal_systems=crystal_systems,
                         space_group=space_group,
+                        use_prototypes=use_prototypes,
                     )
 
                 try:
@@ -2793,6 +2983,34 @@ class ChemistryExplorer:
                 phase_diagram, hull_entries = self._build_phase_diagram(
                     valid_candidates, valid_terminals
                 )
+
+                # Stage 2 adaptive hull refinement: take the most promising
+                # near-hull compositions and run GPU-batched site swaps,
+                # symmetry-breaking rattles/strains, and supercell variants.
+                if refine_hull and optimize and not should_stop():
+                    refine_started = time.perf_counter()
+                    improved = self._refine_near_hull_candidates(
+                        candidates=valid_candidates,
+                        structures_dir=structures_dir,
+                        conn=conn,
+                        e_hull_cutoff=refine_cutoff_mev / 1000.0,
+                        variants_per_candidate=refine_variants,
+                        optimization_max_steps=optimization_max_steps,
+                        optimization_optimizer=optimization_optimizer,
+                        relax_batch_atoms=relax_batch_atoms or default_relax_batch_atoms(),
+                        keep_structures_in_memory=keep_structures_in_memory,
+                    )
+                    stage_timings["hull_refinement"] = (
+                        time.perf_counter() - refine_started
+                    )
+                    if improved > 0:
+                        logger.info(
+                            "Stage 2 hull refinement improved %d near-hull phases; rebuilding hull",
+                            improved,
+                        )
+                        phase_diagram, hull_entries = self._build_phase_diagram(
+                            valid_candidates, valid_terminals
+                        )
 
                 # Update database with hull info
                 for candidate in valid_candidates:

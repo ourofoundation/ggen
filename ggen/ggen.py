@@ -57,6 +57,7 @@ from .calculator import (
 )
 from .colors import Colors
 from .operations import Operations
+from .priors import check_structure_distances, select_space_groups
 from .utils import compute_fmax, parse_chemical_formula
 
 # ===================== TorchSim Integration =====================
@@ -593,6 +594,7 @@ class GGen:
         random_seed: Optional[int] = None,
         enable_trajectory: bool = True,
         device: Optional[str] = None,
+        prototype_catalog: Optional[Any] = None,
     ):
         """Initialize the crystal generator.
 
@@ -602,6 +604,8 @@ class GGen:
             enable_trajectory: Whether to enable trajectory tracking for mutations and relaxations.
             device: Device to use for calculator ('cpu' or 'cuda'). If None, automatically
                 detects CUDA availability and uses it if available. Only used when calculator is None.
+            prototype_catalog: Optional ``PrototypeCatalog`` or path to a SQLite
+                prototype catalog. When None, lazily loads the default catalog if present.
         """
         # Loaded on first use, so CPU-only users (e.g. candidate-generation
         # worker processes) never pay for the model.
@@ -609,6 +613,8 @@ class GGen:
         self._calculator_device = device
         self.random_seed = random_seed
         self.rng = np.random.default_rng(random_seed)
+        self._prototype_catalog = prototype_catalog
+        self._prototype_catalog_loaded = prototype_catalog is not None
 
         self.crystal_ops = Operations(random_seed=random_seed)
         self._current_structure: Optional[Structure] = None
@@ -638,6 +644,19 @@ class GGen:
     @calculator.setter
     def calculator(self, value) -> None:
         self._calculator = value
+
+    def get_prototype_catalog(self):
+        """Return the active ``PrototypeCatalog`` (loading default lazily if present)."""
+        if not self._prototype_catalog_loaded:
+            from .prototypes import PrototypeCatalog
+
+            self._prototype_catalog = PrototypeCatalog.load_default()
+            self._prototype_catalog_loaded = True
+        elif isinstance(self._prototype_catalog, (str, os.PathLike)):
+            from .prototypes import PrototypeCatalog
+
+            self._prototype_catalog = PrototypeCatalog(self._prototype_catalog)
+        return self._prototype_catalog
 
     def cleanup(self) -> None:
         """Clean up internal state to free memory.
@@ -732,15 +751,14 @@ class GGen:
         random_seed: Optional[int] = None,
         symmetry_bias: float = 0.0,
     ) -> int:
-        """Select a random space group from compatible groups with configurable symmetry preference.
+        """Select a random space group from compatible groups using empirical priors.
 
         Args:
             compatible_groups: List of compatible space group dictionaries.
             random_seed: Optional random seed for reproducibility.
             symmetry_bias: Controls preference for higher-symmetry crystal systems.
-                0.0 = uniform distribution (equal weight for orthorhombic and above,
-                      reduced weight for triclinic/monoclinic)
-                1.0 = strong preference for cubic/hexagonal systems
+                0.0 = tempered empirical inorganic distribution (including monoclinic)
+                1.0 = strong preference for high-symmetry systems
                 Default: 0.0
 
         Returns:
@@ -752,59 +770,9 @@ class GGen:
         rng = np.random.default_rng(
             self.random_seed if random_seed is None else random_seed
         )
-
-        # Clamp symmetry_bias to [0, 1]
-        symmetry_bias = max(0.0, min(1.0, symmetry_bias))
-
-        # Base weights: uniform above monoclinic, reduced for triclinic/monoclinic
-        uniform_weights = {
-            (1, 2): 0.5,  # triclinic - reduced
-            (3, 15): 0.5,  # monoclinic - reduced
-            (16, 74): 1.0,  # orthorhombic
-            (75, 142): 1.0,  # tetragonal
-            (143, 167): 1.0,  # trigonal
-            (168, 194): 1.0,  # hexagonal
-            (195, 230): 1.0,  # cubic
-        }
-
-        # Biased weights: strong preference for higher symmetry
-        biased_weights = {
-            (1, 2): 1.0,  # triclinic
-            (3, 15): 2.0,  # monoclinic
-            (16, 74): 3.0,  # orthorhombic
-            (75, 142): 4.0,  # tetragonal
-            (143, 167): 4.5,  # trigonal
-            (168, 194): 5.0,  # hexagonal
-            (195, 230): 6.0,  # cubic
-        }
-
-        def _sys_weight(sg: int) -> float:
-            for a, b in uniform_weights.keys():
-                if a <= sg <= b:
-                    uniform_w = uniform_weights[(a, b)]
-                    biased_w = biased_weights[(a, b)]
-                    # Interpolate between uniform and biased based on symmetry_bias
-                    return uniform_w + symmetry_bias * (biased_w - uniform_w)
-            return 1.0
-
-        weights = []
-        for g in compatible_groups:
-            sg = g["number"]
-            base = _sys_weight(sg)
-            # Small bonuses for structural features (reduced from original)
-            wyckoff_bonus = (
-                min(g.get("wyckoff_positions", 1) / 20.0, 0.5) * symmetry_bias
-            )
-            chiral_bonus = 0.05 * symmetry_bias if g.get("chiral", False) else 0.0
-            inversion_bonus = 0.1 * symmetry_bias if g.get("inversion", False) else 0.0
-            # Remove sgnum_bonus entirely - it was adding extra cubic bias
-            weights.append(base + wyckoff_bonus + chiral_bonus + inversion_bonus)
-
-        probs = np.array(weights, dtype=float)
-        probs /= probs.sum()
-
-        idx = rng.choice(len(compatible_groups), p=probs)
-        return int(compatible_groups[idx]["number"])
+        return select_space_groups(
+            compatible_groups, k=1, rng=rng, symmetry_bias=symmetry_bias
+        )[0]
 
     # -------------------- Crystal quality & scoring utilities --------------------
 
@@ -829,7 +797,7 @@ class GGen:
     def _is_structurally_valid(
         self,
         structure: Structure,
-        min_distance: float = 1.0,
+        min_distance: Optional[float] = None,
         min_volume_per_atom: float = 2.0,
         max_volume_per_atom: float = 100.0,
     ) -> Tuple[bool, str]:
@@ -837,7 +805,8 @@ class GGen:
 
         Args:
             structure: Structure to validate
-            min_distance: Minimum allowed interatomic distance (Å)
+            min_distance: Fixed minimum interatomic distance (Å), or None for
+                species-aware radius bounds.
             min_volume_per_atom: Minimum volume per atom (Å³)
             max_volume_per_atom: Maximum volume per atom (Å³)
 
@@ -854,14 +823,7 @@ class GGen:
         if vol_per_atom > max_volume_per_atom:
             return False, f"volume per atom too large: {vol_per_atom:.2f} Å³"
 
-        # Check for overlapping atoms (computationally cheap for small structures)
-        for i in range(len(structure)):
-            for j in range(i + 1, len(structure)):
-                dist = structure.get_distance(i, j)
-                if dist < min_distance:
-                    return False, f"atoms {i} and {j} too close: {dist:.3f} Å"
-
-        return True, "valid"
+        return check_structure_distances(structure, min_distance=min_distance)
 
     def _score_crystal(
         self,
@@ -883,8 +845,9 @@ class GGen:
         Returns:
             Tuple of (total_score, score_breakdown)
         """
-        # Energy component (lower is better)
+        # Energy component (per atom so candidates with different Z are comparable)
         energy_score = energy
+        energy_per_atom = energy / max(len(crystal.atoms), 1)
 
         # Symmetry bonus: higher SG number generally means higher symmetry
         sg_number = crystal.space_group_number
@@ -894,10 +857,11 @@ class GGen:
         num_wyckoff_sites = crystal.num_wyckoff_sites
         wyckoff_penalty = num_wyckoff_sites * wyckoff_weight
 
-        total_score = energy_score + symmetry_bonus + wyckoff_penalty
+        total_score = energy_per_atom + symmetry_bonus + wyckoff_penalty
 
         breakdown = {
             "energy": energy_score,
+            "energy_per_atom": energy_per_atom,
             "symmetry_bonus": symmetry_bonus,
             "wyckoff_penalty": wyckoff_penalty,
             "total": total_score,
@@ -961,13 +925,13 @@ class GGen:
         symmetry_bias: float = 0.0,
         rng: Optional[np.random.Generator] = None,
     ) -> List[int]:
-        """Select top K space groups with configurable symmetry preference.
+        """Select up to ``top_k`` distinct compatible space groups using empirical priors.
 
         Args:
             compatible_groups: List of compatible space group dicts
             top_k: Number of space groups to return
             symmetry_bias: Controls selection strategy.
-                0.0 = sample uniformly across crystal systems (above monoclinic)
+                0.0 = tempered empirical inorganic distribution (including monoclinic)
                 1.0 = prioritize highest-symmetry space groups
                 Default: 0.0
             rng: Generator used for sampling. Defaults to one seeded from
@@ -978,76 +942,11 @@ class GGen:
         """
         if not compatible_groups:
             return []
-
-        symmetry_bias = max(0.0, min(1.0, symmetry_bias))
-
-        if symmetry_bias >= 0.8:
-            # High bias: just take highest space group numbers
-            sorted_groups = sorted(
-                compatible_groups, key=lambda x: x["number"], reverse=True
-            )
-            return [g["number"] for g in sorted_groups[:top_k]]
-
-        # Lower bias: sample to get diversity across crystal systems
-        # Group by crystal system
-        crystal_systems = {
-            "triclinic": [],
-            "monoclinic": [],
-            "orthorhombic": [],
-            "tetragonal": [],
-            "trigonal": [],
-            "hexagonal": [],
-            "cubic": [],
-        }
-
-        for g in compatible_groups:
-            sg = g["number"]
-            system = self._get_crystal_system_name(sg)
-            if system in crystal_systems:
-                crystal_systems[system].append(g)
-
-        # Build selection with representation from each non-empty system
-        # Prioritize systems above monoclinic
-        priority_systems = [
-            "orthorhombic",
-            "tetragonal",
-            "trigonal",
-            "hexagonal",
-            "cubic",
-        ]
-        low_priority_systems = ["triclinic", "monoclinic"]
-
-        selected = []
         if rng is None:
             rng = np.random.default_rng(self.random_seed)
-
-        # First pass: one from each priority system that has compatible groups
-        for system in priority_systems:
-            if crystal_systems[system] and len(selected) < top_k:
-                # Pick one randomly from this system
-                group = rng.choice(crystal_systems[system])
-                selected.append(group["number"])
-
-        # Second pass: fill remaining slots, allowing duplicates from systems
-        all_priority = []
-        for system in priority_systems:
-            all_priority.extend(crystal_systems[system])
-
-        while len(selected) < top_k and all_priority:
-            group = rng.choice(all_priority)
-            if group["number"] not in selected:
-                selected.append(group["number"])
-            # Remove to avoid infinite loop if we run out
-            all_priority = [g for g in all_priority if g["number"] not in selected]
-
-        # If still not enough, add from low priority systems
-        if len(selected) < top_k:
-            for system in low_priority_systems:
-                for g in crystal_systems[system]:
-                    if g["number"] not in selected and len(selected) < top_k:
-                        selected.append(g["number"])
-
-        return selected
+        return select_space_groups(
+            compatible_groups, k=top_k, rng=rng, symmetry_bias=symmetry_bias
+        )
 
     # -------------------- Trajectory management --------------------
 
@@ -1598,7 +1497,14 @@ class GGen:
         )
         steps_between_swaps = 5
         max_iterations = max(1, max_steps // steps_between_swaps)
-        budget = int(batch_atoms or 0)
+        if batch_atoms is None:
+            if torch.cuda.is_available():
+                total_mib = torch.cuda.get_device_properties(0).total_memory / (1024 * 1024)
+                budget = max(_MIN_RELAX_BATCH_ATOMS, int(0.75 * total_mib / 4.0))
+            else:
+                budget = 1000
+        else:
+            budget = int(batch_atoms)
         if budget <= 0:
             raise ValueError("batch_atoms must be a positive atom budget")
         if self._relax_batch_atoms_cap:
@@ -2139,9 +2045,13 @@ class GGen:
         symmetry_bias: float = 0.0,
         crystal_systems: Optional[List[str]] = None,
         refine_symmetry: bool = True,
-        min_distance_filter: float = 1.0,
+        min_distance_filter: Optional[float] = None,
         volume_bounds: Tuple[float, float] = (2.0, 100.0),
         preserve_symmetry: bool = False,
+        multi_z: Optional[bool] = None,
+        max_atoms: int = 24,
+        use_prototypes: bool = False,
+        max_prototype_candidates: Optional[int] = None,
         # Iterative refinement parameters
         max_iterations: int = 1,
         convergence_threshold: float = 0.01,
@@ -2238,6 +2148,17 @@ class GGen:
         if num_trials < 1:
             raise ValueError("num_trials must be >= 1")
 
+        if multi_z is None:
+            _, base_counts = parse_chemical_formula(formula)
+            use_multi_z = (
+                space_group is None
+                and multi_spacegroup
+                and len(base_counts) > 0
+                and math.gcd(*base_counts) == 1
+            )
+        else:
+            use_multi_z = bool(multi_z)
+
         batch = self.generate_candidates(
             formula=formula,
             space_group=space_group,
@@ -2248,6 +2169,10 @@ class GGen:
             crystal_systems=crystal_systems,
             min_distance_filter=min_distance_filter,
             volume_bounds=volume_bounds,
+            multi_z=use_multi_z,
+            max_atoms=max_atoms,
+            use_prototypes=use_prototypes,
+            max_prototype_candidates=max_prototype_candidates,
             show_progress=show_progress,
         )
         return self.relax_and_select(
@@ -2273,8 +2198,12 @@ class GGen:
         top_k_spacegroups: Optional[int] = None,
         symmetry_bias: float = 0.0,
         crystal_systems: Optional[List[str]] = None,
-        min_distance_filter: float = 1.0,
+        min_distance_filter: Optional[float] = None,
         volume_bounds: Tuple[float, float] = (2.0, 100.0),
+        multi_z: bool = False,
+        max_atoms: int = 24,
+        use_prototypes: bool = False,
+        max_prototype_candidates: Optional[int] = None,
         show_progress: bool = False,
     ) -> Dict[str, Any]:
         """Generate candidate crystals for a formula (CPU-only phase).
@@ -2328,15 +2257,8 @@ class GGen:
             counts,
         )
 
-        # Get compatible space groups
-        compatible = self.get_compatible_space_groups(elements, counts)
-        if not compatible:
-            raise ValueError(
-                f"No compatible space groups found for composition {formula}"
-            )
-        logger.info("Found %d compatible space groups for %s", len(compatible), formula)
-
-        # Filter by crystal system if specified
+        # Filter helper for crystal_systems
+        crystal_systems_lower: Optional[List[str]] = None
         if crystal_systems is not None:
             valid_systems = {
                 "triclinic",
@@ -2347,7 +2269,6 @@ class GGen:
                 "hexagonal",
                 "cubic",
             }
-            # Normalize to lowercase
             crystal_systems_lower = [s.lower() for s in crystal_systems]
             invalid = set(crystal_systems_lower) - valid_systems
             if invalid:
@@ -2356,123 +2277,260 @@ class GGen:
                     f"Valid options: {sorted(valid_systems)}"
                 )
 
-            # Filter compatible groups to only those in specified systems
-            compatible = [
+        def _filter_systems(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if crystal_systems_lower is None:
+                return groups
+            return [
                 g
-                for g in compatible
+                for g in groups
                 if self._get_crystal_system_name(g["number"]) in crystal_systems_lower
             ]
-            if not compatible:
-                raise ValueError(
-                    f"No compatible space groups found for composition {formula} "
-                    f"in crystal system(s): {crystal_systems}"
-                )
-            logger.info(
-                "Filtered to %d space groups in systems: %s",
-                len(compatible),
-                crystal_systems,
-            )
 
-        # Determine which space groups to try
+        # Get compatible space groups for the base cell
+        compatible = _filter_systems(self.get_compatible_space_groups(elements, counts))
+
+        # Determine which (space_group, pyxtal_counts, trial_idx) tasks to run.
+        # When multi_z is enabled on a reduced formula, spread trials across
+        # Z = 1, 2, 3, 4 (up to max_atoms) so phases requiring Z_prim > 1
+        # (e.g. rutile TiO2, wurtzite GaN, spinel MgAl2O4, Fe2B) are reachable.
         target_space_groups: List[int] = []
         was_randomly_selected = False
+        trial_tasks: List[Tuple[int, List[int], int]] = []
 
-        if space_group is not None:
-            # User specified a space group - validate it. The formula is a
-            # composition ratio, so scale it to the smallest whole number of
-            # formula units the group can host (e.g. 2:1:1 -> 8:4:4 for Fm-3m).
-            sg_num = int(space_group)
-            groups_by_number = _get_pyxtal_groups_by_number()
-            if sg_num not in groups_by_number:
-                raise ValueError(
-                    f"Invalid space group number: {space_group} (must be 1-230)"
+        use_multi_z = (
+            multi_z
+            and space_group is None
+            and multi_spacegroup
+            and len(counts) > 0
+            and math.gcd(*counts) == 1
+        )
+        base_total = sum(counts)
+        z_values = (
+            [z for z in (1, 2, 3, 4) if base_total * z <= max(max_atoms, base_total)]
+            if use_multi_z
+            else [1]
+        ) or [1]
+
+        # Optional prototype substitution proposals (chemically ranked known
+        # inorganic structure types). Prototype slots count against num_trials
+        # so total relaxation budget stays bounded.
+        proto_candidates: List[Candidate] = []
+        if use_prototypes:
+            catalog = self.get_prototype_catalog()
+            if catalog is not None:
+                proto_budget = (
+                    int(max_prototype_candidates)
+                    if max_prototype_candidates is not None
+                    else min(max(3, num_trials // 2), num_trials)
                 )
-            scaled = _scale_counts_to_compatible(groups_by_number[sg_num], counts)
-            if scaled is None:
-                raise ValueError(
-                    f"Composition {counts} not compatible with space group {sg_num} "
-                    f"at any formula-unit multiple. "
-                    f"Compatible space groups: {[x['number'] for x in compatible]}"
+                exact_atoms = (
+                    sum(counts)
+                    if (not use_multi_z and len(counts) > 0 and math.gcd(*counts) > 1)
+                    else None
                 )
-            if scaled != counts:
-                z = sum(scaled) // sum(counts)
-                logger.info(
-                    "Scaled composition %s -> %s (Z=%d) to fit space group %d Wyckoff positions",
-                    counts,
-                    scaled,
-                    z,
-                    sg_num,
+                proto_candidates = catalog.propose(
+                    elements=elements,
+                    counts=counts,
+                    max_candidates=proto_budget,
+                    max_atoms=max(max_atoms, sum(counts)),
+                    exact_atoms=exact_atoms,
+                    space_group=space_group,
+                    crystal_systems=crystal_systems_lower,
+                    min_distance_filter=min_distance_filter,
+                    volume_bounds=volume_bounds,
                 )
-                counts = scaled
-            target_space_groups = [sg_num]
-            logger.info("Using user-specified space group: %d", sg_num)
-        elif multi_spacegroup:
-            # Try multiple space groups with configurable symmetry preference
-            # One group per trial unless told otherwise: which group a trial
-            # starts in decides whether it can reach the ground state far more
-            # than a second trial in the same group does (see
-            # docs/search_convergence.md).
-            target_space_groups = self._select_top_space_groups(
-                compatible,
-                top_k=min(num_trials, top_k_spacegroups or num_trials),
-                symmetry_bias=symmetry_bias,
-                rng=self._derive_rng(formula, "space_groups"),
+                if proto_candidates:
+                    logger.debug(
+                        "Prototype catalog proposed %d candidates for %s (SGs: %s)",
+                        len(proto_candidates),
+                        formula,
+                        [c.space_group_number for c in proto_candidates],
+                    )
+
+        pyxtal_trials = max(0, num_trials - len(proto_candidates))
+
+        if pyxtal_trials == 0:
+            # All trial slots filled by prototype candidates
+            target_space_groups = list(
+                dict.fromkeys(c.space_group_number for c in proto_candidates)
             )
-            was_randomly_selected = True
-            logger.debug(
-                "Multi-spacegroup mode (symmetry_bias=%.2f): trying %d space groups: %s",
-                symmetry_bias,
-                len(target_space_groups),
-                target_space_groups,
-            )
+            was_randomly_selected = space_group is None
+        elif len(z_values) > 1:
+            # Build compatible groups for each Z tier and distribute pyxtal_trials
+            tier_compat: List[Tuple[int, List[int], List[Dict[str, Any]]]] = []
+            for z in z_values:
+                z_counts = [c * z for c in counts]
+                z_compat = _filter_systems(
+                    self.get_compatible_space_groups(elements, z_counts)
+                )
+                if z_compat:
+                    tier_compat.append((z, z_counts, z_compat))
+            if not tier_compat:
+                if not proto_candidates:
+                    raise ValueError(
+                        f"No compatible space groups found for composition {formula}"
+                        + (
+                            f" in crystal system(s): {crystal_systems}"
+                            if crystal_systems is not None
+                            else ""
+                        )
+                    )
+            else:
+                # Keep union of compatible groups for error reporting/metadata
+                seen_compat: Dict[int, Dict[str, Any]] = {}
+                for _, _, z_compat in tier_compat:
+                    for g in z_compat:
+                        seen_compat.setdefault(g["number"], g)
+                compatible = list(seen_compat.values())
+
+                n_tiers = len(tier_compat)
+                seen_target: set[int] = set()
+                was_randomly_selected = True
+                for tier_pos, (z, z_counts, z_compat) in enumerate(tier_compat):
+                    tier_trials = pyxtal_trials // n_tiers + (
+                        tier_pos < pyxtal_trials % n_tiers
+                    )
+                    if tier_trials <= 0:
+                        continue
+                    tier_sgs = self._select_top_space_groups(
+                        z_compat,
+                        top_k=min(tier_trials, top_k_spacegroups or tier_trials),
+                        symmetry_bias=symmetry_bias,
+                        rng=self._derive_rng(formula, f"space_groups_z{z}"),
+                    )
+                    tier_multiples = {g["number"]: g["cell_multiple"] for g in z_compat}
+                    n_groups = len(tier_sgs)
+                    for pos, sg_num in enumerate(tier_sgs):
+                        if sg_num not in seen_target:
+                            seen_target.add(sg_num)
+                            target_space_groups.append(sg_num)
+                        pyxtal_counts = [c * tier_multiples[sg_num] for c in z_counts]
+                        n_sg_trials = tier_trials // n_groups + (
+                            pos < tier_trials % n_groups
+                        )
+                        for t_idx in range(n_sg_trials):
+                            trial_tasks.append((sg_num, pyxtal_counts, t_idx))
+                logger.debug(
+                    "Multi-Z mode for %s (Z=%s): %d trials across %d space groups",
+                    formula,
+                    [z for z, _, _ in tier_compat],
+                    len(trial_tasks),
+                    len(target_space_groups),
+                )
         else:
-            # Single auto-selected space group
-            selected = self.select_random_space_group_with_symmetry_preference(
-                compatible, random_seed=self.random_seed, symmetry_bias=symmetry_bias
-            )
-            target_space_groups = [selected]
-            was_randomly_selected = True
-            logger.info(
-                "Auto-selected space group (symmetry_bias=%.2f): %d",
-                symmetry_bias,
-                selected,
-            )
+            if not compatible:
+                if not proto_candidates:
+                    raise ValueError(
+                        f"No compatible space groups found for composition {formula}"
+                        + (
+                            f" in crystal system(s): {crystal_systems}"
+                            if crystal_systems is not None
+                            else ""
+                        )
+                    )
+            else:
+                logger.info("Found %d compatible space groups for %s", len(compatible), formula)
+
+                if space_group is not None:
+                    # User specified a space group - validate it. The formula is a
+                    # composition ratio, so scale it to the smallest whole number of
+                    # formula units the group can host (e.g. 2:1:1 -> 8:4:4 for Fm-3m).
+                    sg_num = int(space_group)
+                    groups_by_number = _get_pyxtal_groups_by_number()
+                    if sg_num not in groups_by_number:
+                        raise ValueError(
+                            f"Invalid space group number: {space_group} (must be 1-230)"
+                        )
+                    scaled = _scale_counts_to_compatible(groups_by_number[sg_num], counts)
+                    if scaled is None:
+                        raise ValueError(
+                            f"Composition {counts} not compatible with space group {sg_num} "
+                            f"at any formula-unit multiple. "
+                            f"Compatible space groups: {[x['number'] for x in compatible]}"
+                        )
+                    if scaled != counts:
+                        z = sum(scaled) // sum(counts)
+                        logger.info(
+                            "Scaled composition %s -> %s (Z=%d) to fit space group %d Wyckoff positions",
+                            counts,
+                            scaled,
+                            z,
+                            sg_num,
+                        )
+                        counts = scaled
+                    target_space_groups = [sg_num]
+                    logger.info("Using user-specified space group: %d", sg_num)
+                elif multi_spacegroup:
+                    # Try multiple space groups with empirical inorganic priors
+                    # One group per trial unless told otherwise: which group a trial
+                    # starts in decides whether it can reach the ground state far more
+                    # than a second trial in the same group does (see
+                    # docs/search_convergence.md).
+                    target_space_groups = self._select_top_space_groups(
+                        compatible,
+                        top_k=min(pyxtal_trials, top_k_spacegroups or pyxtal_trials),
+                        symmetry_bias=symmetry_bias,
+                        rng=self._derive_rng(formula, "space_groups"),
+                    )
+                    was_randomly_selected = True
+                    logger.debug(
+                        "Multi-spacegroup mode (symmetry_bias=%.2f): trying %d space groups: %s",
+                        symmetry_bias,
+                        len(target_space_groups),
+                        target_space_groups,
+                    )
+                else:
+                    # Single auto-selected space group
+                    selected = self.select_random_space_group_with_symmetry_preference(
+                        compatible, random_seed=self.random_seed, symmetry_bias=symmetry_bias
+                    )
+                    target_space_groups = [selected]
+                    was_randomly_selected = True
+                    logger.info(
+                        "Auto-selected space group (symmetry_bias=%.2f): %d",
+                        symmetry_bias,
+                        selected,
+                    )
+
+                # What PyXtal is asked to place: the counts as given for a group the
+                # caller named (already scaled to fit it), otherwise enough for the
+                # group's conventional cell, so every candidate's primitive cell holds
+                # the formula.
+                cell_multiples = {g["number"]: g["cell_multiple"] for g in compatible}
+                counts_by_group = {
+                    sg_number: (
+                        counts
+                        if space_group is not None
+                        else [c * cell_multiples[sg_number] for c in counts]
+                    )
+                    for sg_number in target_space_groups
+                }
+
+                num_groups = len(target_space_groups)
+                trial_tasks = [
+                    (sg_number, counts_by_group[sg_number], trial_idx)
+                    for position, sg_number in enumerate(target_space_groups)
+                    for trial_idx in range(
+                        pyxtal_trials // num_groups + (position < pyxtal_trials % num_groups)
+                    )
+                ]
 
         # Generate crystals across all target space groups
-        candidate_list: List[Tuple[Candidate, int]] = []
+        candidate_list: List[Tuple[Candidate, int]] = [
+            (cand, cand.space_group_number) for cand in proto_candidates
+        ]
+        for cand in proto_candidates:
+            if cand.space_group_number not in target_space_groups:
+                target_space_groups.append(cand.space_group_number)
+
         generation_stats = {
-            "total_attempts": 0,
+            "total_attempts": len(proto_candidates),
             "valid_pyxtal": 0,
-            "passed_prefilter": 0,
+            "prototype_candidates": len(proto_candidates),
+            "passed_prefilter": len(proto_candidates),
             "energy_evaluated": 0,
             "by_spacegroup": {},
         }
-
-        # What PyXtal is asked to place: the counts as given for a group the
-        # caller named (already scaled to fit it), otherwise enough for the
-        # group's conventional cell, so every candidate's primitive cell holds
-        # the formula.
-        cell_multiples = {g["number"]: g["cell_multiple"] for g in compatible}
-        counts_by_group = {
-            sg_number: (
-                counts
-                if space_group is not None
-                else [c * cell_multiples[sg_number] for c in counts]
-            )
-            for sg_number in target_space_groups
-        }
-
-        # Build trial list: [(sg_number, trial_idx), ...]. Exactly num_trials
-        # trials, dealt round the groups so none gets a second trial before
-        # every group has had its first.
-        num_groups = len(target_space_groups)
-        trial_tasks = [
-            (sg_number, trial_idx)
-            for position, sg_number in enumerate(target_space_groups)
-            for trial_idx in range(
-                num_trials // num_groups + (position < num_trials % num_groups)
-            )
-        ]
 
         # Create tqdm iterator for trials
         C = Colors
@@ -2490,7 +2548,7 @@ class GGen:
             )
 
         trial_generation_started = time.perf_counter()
-        for sg_number, trial_idx in trial_iter:
+        for sg_number, pyxtal_counts, trial_idx in trial_iter:
             # Initialize sg_stats on first trial for this SG
             if sg_number not in generation_stats["by_spacegroup"]:
                 generation_stats["by_spacegroup"][sg_number] = {
@@ -2507,6 +2565,12 @@ class GGen:
             # pyxtal's atomic generator ignores ``seed``; only ``random_state``
             # reaches its RNG. Each trial gets its own stream so trials differ
             # from each other but repeat exactly under the same random_seed.
+            # Sampling factor in [0.7, 1.0] avoids PyXtal's inflated 1.1 default
+            # (which left >50% of small cells inflated after relaxation).
+            trial_rng = self._derive_rng(
+                formula, sg_number, sum(pyxtal_counts), trial_idx
+            )
+            volume_factor = float(trial_rng.uniform(0.7, 1.0))
             c = pyxtal()
             try:
                 c.from_random(
@@ -2514,8 +2578,9 @@ class GGen:
                     # The cached Group saves rebuilding its Wyckoff tables per trial
                     group=_get_pyxtal_groups_by_number()[sg_number],
                     species=elements,
-                    numIons=counts_by_group[sg_number],
-                    random_state=self._derive_rng(formula, sg_number, trial_idx),
+                    numIons=pyxtal_counts,
+                    factor=volume_factor,
+                    random_state=trial_rng,
                     tm=_default_tolerance_matrix(),
                 )
             except TypeError:
@@ -2524,7 +2589,8 @@ class GGen:
                     dim=3,
                     group=sg_number,
                     species=elements,
-                    numIons=counts_by_group[sg_number],
+                    numIons=pyxtal_counts,
+                    factor=volume_factor,
                 )
 
             if not c.valid:
@@ -2829,51 +2895,59 @@ class GGen:
                     rss_mb(),
                 )
 
-            # Find the best by final relaxed energy
+            # Find the best by final relaxed energy per atom (handles batches
+            # mixing different formula-unit multiples Z).
             if not relaxed_results:
                 raise ValueError("All candidates failed relaxation")
 
             best_idx = min(
-                range(len(relaxed_results)), key=lambda i: relaxed_results[i][1]
+                range(len(relaxed_results)),
+                key=lambda i: relaxed_results[i][1] / max(len(relaxed_results[i][0]), 1),
             )
             structure, final_energy, optimization_steps, best_fmax = relaxed_results[
                 best_idx
             ]
             best_sg = candidate_sgs[best_idx]
             best_crystal = candidate_crystals[best_idx]
-            best_score = final_energy
+            best_score = final_energy / max(len(structure), 1)
             best_breakdown = {
                 "energy": final_energy,
+                "energy_per_atom": best_score,
                 "symmetry_bonus": 0.0,
                 "wyckoff_penalty": 0.0,
-                "total": final_energy,
+                "total": best_score,
                 "space_group": best_sg,
                 "num_wyckoff_sites": best_crystal.num_wyckoff_sites,
                 "selection_method": "batch_relax_all",
             }
 
-            # Log comparison of initial vs final ranking
-            initial_energies = [c[2]["energy"] for c in all_candidates]
-            final_energies = [r[1] for r in relaxed_results]
+            # Log comparison of initial vs final ranking (per atom)
+            initial_energies_pa = [
+                c[2]["energy"] / max(len(c[0].atoms), 1) for c in all_candidates
+            ]
+            final_energies_pa = [
+                r[1] / max(len(r[0]), 1) for r in relaxed_results
+            ]
 
             initial_best_idx = min(
-                range(len(initial_energies)), key=lambda i: initial_energies[i]
+                range(len(initial_energies_pa)), key=lambda i: initial_energies_pa[i]
             )
 
             logger.debug(
                 "Best relaxed candidate: SG %d, energy=%.4f eV (%.4f eV/atom)",
                 best_sg,
                 final_energy,
-                final_energy / len(structure) if len(structure) else final_energy,
+                best_score,
             )
 
             if not precomputed and initial_best_idx != best_idx:
                 logger.debug(
-                    "Initial energy heuristic would have picked SG %d (final energy=%.4f eV, rank %d)",
+                    "Initial energy heuristic would have picked SG %d (final=%.4f eV/atom, rank %d)",
                     candidate_sgs[initial_best_idx],
-                    final_energies[initial_best_idx],
+                    final_energies_pa[initial_best_idx],
                     sorted(
-                        range(len(final_energies)), key=lambda i: final_energies[i]
+                        range(len(final_energies_pa)),
+                        key=lambda i: final_energies_pa[i],
                     ).index(initial_best_idx)
                     + 1,
                 )
@@ -2916,6 +2990,7 @@ class GGen:
                         "space_group_number": trial_sg_num,
                         "space_group_symbol": trial_sg_sym,
                         "original_space_group": candidate_sgs[idx],
+                        "source": candidate_crystals[idx].source,
                         "optimization_steps": trial_steps,
                         "final_fmax": trial_fmax,
                     }
@@ -2947,6 +3022,7 @@ class GGen:
 
         symmetry_refinement_started = time.perf_counter()
         pending_rerelax: Optional[Structure] = None
+        pending_rerelax_was_snapped = False
 
         # Post-relaxation symmetry refinement, then a polish of the winner on
         # the energy surface: refinement moves atoms to ideal positions, and a
@@ -2963,7 +3039,8 @@ class GGen:
             refined_struct, refined_sg, refined_symbol = (
                 self._refine_to_higher_symmetry(structure)
             )
-            if refined_sg > 1:
+            was_symmetry_snapped = refined_sg > 1
+            if was_symmetry_snapped:
                 logger.debug(
                     "Symmetry refinement: %s (#%d), %d -> %d atoms",
                     refined_symbol,
@@ -2975,11 +3052,12 @@ class GGen:
                 logger.debug("No higher symmetry detected after relaxation")
             to_polish = (
                 refined_struct
-                if refined_sg > 1
+                if was_symmetry_snapped
                 else structure if self.relaxes_off_surface else None
             )
             if to_polish is not None and defer_symmetry_rerelax:
                 pending_rerelax = to_polish
+                pending_rerelax_was_snapped = was_symmetry_snapped
             elif to_polish is not None:
                 polished = self.relax_atoms(
                     [_atoms_from_structure(to_polish)],
@@ -2989,13 +3067,28 @@ class GGen:
                     on_surface=True,
                 )
                 if polished and np.isfinite(polished[0][1]):
-                    structure, final_energy, polish_steps, best_fmax = polished[0]
-                    optimization_steps += polish_steps
-                    logger.debug(
-                        "Polished on the energy surface: %d steps, energy=%.4f eV",
-                        polish_steps,
-                        final_energy,
-                    )
+                    p_struct, p_energy, polish_steps, p_fmax = polished[0]
+                    unpolished_epa = final_energy / max(len(structure), 1)
+                    polished_epa = p_energy / max(len(p_struct), 1)
+                    if not was_symmetry_snapped or polished_epa <= unpolished_epa + 0.002:
+                        structure, final_energy, best_fmax = (
+                            p_struct,
+                            p_energy,
+                            p_fmax,
+                        )
+                        optimization_steps += polish_steps
+                        logger.debug(
+                            "Polished on the energy surface: %d steps, energy=%.4f eV (%.4f eV/atom)",
+                            polish_steps,
+                            final_energy,
+                            polished_epa,
+                        )
+                    else:
+                        logger.debug(
+                            "Rejected symmetry-snapped polish (%.4f > %.4f eV/atom); keeping relaxed winner",
+                            polished_epa,
+                            unpolished_epa,
+                        )
             if mem_trace:
                 logger.info(
                     "[mem] after symmetry refinement %s: RSS=%.0f MiB",
@@ -3102,6 +3195,8 @@ class GGen:
             "best_crystal_energy": final_energy,
             "best_crystal_score": best_score,
             "score_breakdown": best_breakdown,
+            "candidate_source": best_crystal.source,
+            "candidate_metadata": dict(best_crystal.metadata),
             "geometry_optimized": optimize_geometry,
             "symmetry_refined": refine_symmetry and optimize_geometry,
             "generation_stats": generation_stats,
@@ -3113,6 +3208,7 @@ class GGen:
         }
         if pending_rerelax is not None:
             resp["pending_rerelax"] = pending_rerelax
+            resp["_pending_rerelax_was_snapped"] = pending_rerelax_was_snapped
         if serialize_output:
             resp["cif_content"] = cif_text
             resp["cif_base64"] = cif64
@@ -3139,13 +3235,27 @@ class GGen:
 
         Counterpart of ``relax_and_select(..., defer_symmetry_rerelax=True)``:
         ``relaxed`` is the relaxation of ``resp["pending_rerelax"]``. If it
-        failed, the response keeps describing the unrefined winner.
+        failed, or if symmetry snapping pushed the energy per atom above the
+        unpolished winner by more than 2 meV/atom, keep the unrefined winner.
         """
         resp.pop("pending_rerelax", None)
+        was_snapped = bool(resp.pop("_pending_rerelax_was_snapped", False))
         if relaxed is None or not np.isfinite(relaxed[1]):
             return resp
 
         structure, energy, steps, final_fmax = relaxed
+        if was_snapped and "structure" in resp and "best_crystal_energy" in resp:
+            prev_epa = resp["best_crystal_energy"] / max(len(resp["structure"]), 1)
+            new_epa = energy / max(len(structure), 1)
+            if new_epa > prev_epa + 0.002:
+                logger.debug(
+                    "Rejected deferred symmetry-snapped polish for %s (%.4f > %.4f eV/atom)",
+                    resp.get("formula", "?"),
+                    new_epa,
+                    prev_epa,
+                )
+                return resp
+
         spg = SpacegroupAnalyzer(structure, symprec=SYMPREC)
         resp["structure"] = structure
         resp["best_crystal_energy"] = energy
@@ -3168,7 +3278,7 @@ class GGen:
         symmetry_weight: float,
         symmetry_bias: float,
         crystal_systems: Optional[List[str]],
-        min_distance_filter: float,
+        min_distance_filter: Optional[float],
         volume_bounds: Tuple[float, float],
         preserve_symmetry: bool,
         optimization_max_steps: int,
@@ -3195,6 +3305,7 @@ class GGen:
         iteration_history: List[Dict[str, Any]] = []
         best_structure: Optional[Structure] = None
         best_energy = float("inf")
+        best_epa = float("inf")
         best_sg = None
         detected_sg = None
         converged = False
@@ -3256,17 +3367,17 @@ class GGen:
             current_energy = result["best_crystal_energy"]
             current_sg = result["final_space_group"]
             current_structure = self.get_structure()
+            current_epa = current_energy / max(len(current_structure), 1)
 
-            # Log iteration results
-            energy_delta = (
-                best_energy - current_energy if best_energy != float("inf") else 0
-            )
+            # Log iteration results (per atom so different Z are comparable)
+            energy_delta = best_epa - current_epa if best_epa != float("inf") else 0
             logger.info(
-                "Iteration %d result: SG=%d (%s), energy=%.4f eV (Δ=%.4f eV)",
+                "Iteration %d result: SG=%d (%s), energy=%.4f eV (%.4f eV/atom, Δ=%.4f eV/atom)",
                 iteration + 1,
                 current_sg,
                 result["final_space_group_symbol"],
                 current_energy,
+                current_epa,
                 energy_delta,
             )
 
@@ -3278,27 +3389,29 @@ class GGen:
                     "final_space_group": current_sg,
                     "final_space_group_symbol": result["final_space_group_symbol"],
                     "energy": current_energy,
+                    "energy_per_atom": current_epa,
                     "energy_delta": energy_delta,
                     "optimization_steps": result.get("optimization_steps", 0),
                     "generation_stats": result.get("generation_stats", {}),
                 }
             )
 
-            # Check for improvement
-            if current_energy < best_energy:
-                improvement = best_energy - current_energy
+            # Check for improvement (per atom)
+            if current_epa < best_epa:
+                improvement = best_epa - current_epa
                 logger.info(
-                    "New best structure found! Energy improved by %.4f eV",
+                    "New best structure found! Energy improved by %.4f eV/atom",
                     improvement,
                 )
                 best_structure = current_structure
                 best_energy = current_energy
+                best_epa = current_epa
                 best_sg = current_sg
 
                 # Check convergence
                 if improvement < convergence_threshold and iteration > 0:
                     logger.info(
-                        "Converged: energy improvement %.4f eV < threshold %.4f eV",
+                        "Converged: energy improvement %.4f eV/atom < threshold %.4f eV/atom",
                         improvement,
                         convergence_threshold,
                     )
