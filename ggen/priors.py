@@ -388,8 +388,13 @@ def _stoichiometry_score(
     stoich: Dict[str, int],
     *,
     has_anion_nonmetal: bool,
+    large_cells: bool = False,
 ) -> float:
-    """Higher score = higher priority stoichiometry to explore first."""
+    """Higher score = higher priority stoichiometry to explore first.
+
+    ``large_cells`` leaves out the two terms that reward small formula units
+    (ratio simplicity and the common-template bonus).
+    """
     comp = Composition(stoich)
     reduced = comp.reduced_composition
     reduced_counts = tuple(sorted(int(v) for v in reduced.get_el_amt_dict().values()))
@@ -398,10 +403,12 @@ def _stoichiometry_score(
     z = max(1, cell_total // max(1, reduced_total))
 
     # 1. Simplicity of the reduced ratio (small formula units first)
-    score = 10.0 / (1.0 + 0.35 * reduced_total)
+    score = 0.0
+    if not large_cells:
+        score += 10.0 / (1.0 + 0.35 * reduced_total)
 
-    # 2. Bonus for common inorganic stoichiometry templates
-    score += COMMON_STOICHIOMETRY_BONUS.get(reduced_counts, 0.0)
+        # 2. Bonus for common inorganic stoichiometry templates
+        score += COMMON_STOICHIOMETRY_BONUS.get(reduced_counts, 0.0)
 
     # 3. Soft charge-neutrality bonus when electronegative anions are present
     if has_anion_nonmetal and is_charge_balanced(stoich):
@@ -417,10 +424,17 @@ def _stoichiometry_score(
     return score
 
 
+# Above this window floor a search is after large cells, where the ratios
+# worth trying are the complex ones (3:29, 2:17, 1:12) a simplicity prior
+# ranks last.
+LARGE_CELL_MIN_ATOMS = 16
+
+
 def rank_stoichiometries(
     stoichiometries: Sequence[Dict[str, int]],
     max_count: Optional[int] = None,
     rng: Optional[np.random.Generator] = None,
+    min_atoms: int = 1,
 ) -> List[Dict[str, int]]:
     """Order stoichiometries by chemical plausibility rather than uniform chance.
 
@@ -429,6 +443,14 @@ def rank_stoichiometries(
     A small deterministic tie-breaking jitter keeps equal-priority ratios
     diverse across seeds without letting obscure prime ratios crowd out simple
     ones.
+
+    Every reduced ratio gets one cell before any ratio gets a second, so a
+    simple ratio cannot fill the list with its multiples.
+
+    When ``min_atoms`` is above ``LARGE_CELL_MIN_ATOMS`` the simplicity and
+    template terms are dropped and ratios are drawn evenly, leaning to few
+    formula units per cell (charge balance still counts): a large-cell search
+    wants the ratios that need a large cell.
     """
     if not stoichiometries:
         return []
@@ -436,15 +458,36 @@ def rank_stoichiometries(
     # Check if any element in the set is a strong anion-forming nonmetal
     all_elements = {el for s in stoichiometries for el in s}
     has_anion = bool(all_elements & _ANION_NONMETALS)
+    large_cells = min_atoms > LARGE_CELL_MIN_ATOMS
 
-    scored = []
+    by_ratio: Dict[str, List[Tuple[float, int, int, Dict[str, int]]]] = {}
     for idx, stoich in enumerate(stoichiometries):
-        base = _stoichiometry_score(stoich, has_anion_nonmetal=has_anion)
-        jitter = float(rng.uniform(0.0, 0.35)) if rng is not None else 0.0
-        scored.append((base + jitter, -sum(stoich.values()), idx, stoich))
+        base = _stoichiometry_score(
+            stoich, has_anion_nonmetal=has_anion, large_cells=large_cells
+        )
+        ratio = Composition(stoich).reduced_formula
+        by_ratio.setdefault(ratio, []).append(
+            (base, -sum(stoich.values()), idx, stoich)
+        )
 
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    ordered = [item[3] for item in scored]
+    # One jitter per ratio, so it orders ratios and not a ratio's own cells.
+    # With the simplicity term gone it is the main term, hence the wider draw.
+    width = 1.0 if large_cells else 0.35
+    ranked_ratios = []
+    for cells in by_ratio.values():
+        cells.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        jitter = float(rng.uniform(0.0, width)) if rng is not None else 0.0
+        ranked_ratios.append((cells[0][0] + jitter, cells[0][1], cells[0][2], cells))
+    ranked_ratios.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+
+    ordered: List[Dict[str, int]] = []
+    depth = 0
+    while True:
+        layer = [cells[depth][3] for *_, cells in ranked_ratios if len(cells) > depth]
+        if not layer:
+            break
+        ordered.extend(layer)
+        depth += 1
     if max_count is not None:
         return ordered[:max_count]
     return ordered

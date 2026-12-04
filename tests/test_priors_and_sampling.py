@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from pymatgen.core import Lattice, Structure
+from pymatgen.core import Composition, Lattice, Structure
 from pyxtal.symmetry import Group
 
 from ggen import GGen
@@ -213,3 +213,49 @@ def test_centring_multiple_accepts_primitive_formula_for_centered_sg():
     compat_scaled, _ = group.check_compatible([1 * mult, 1 * mult])
     assert compat_raw is False
     assert compat_scaled is True
+
+
+def test_enumerate_stoichiometries_respects_min_atoms():
+    from ggen.explorer import ChemistryExplorer
+
+    explorer = ChemistryExplorer.__new__(ChemistryExplorer)
+    stoichs = explorer.enumerate_stoichiometries(
+        ["Fe", "Ti", "Y"], max_atoms=32, min_atoms=21
+    )
+    totals = [sum(s.values()) for s in stoichs]
+    assert totals and min(totals) >= 21 and max(totals) <= 32
+    # A simple ratio is still reachable through a multiple that fits the window.
+    assert {"Fe": 22, "Ti": 2} in stoichs or {"Ti": 2, "Fe": 22} in stoichs
+
+
+def test_rank_stoichiometries_gives_each_ratio_one_cell_first():
+    stoichs = [
+        {"Fe": 1, "Mn": 2},
+        {"Fe": 2, "Mn": 4},
+        {"Fe": 4, "Mn": 8},
+        {"Fe": 1, "Mn": 3},
+        {"Fe": 3, "Mn": 7},
+    ]
+    ranked = rank_stoichiometries(stoichs, max_count=3, rng=np.random.default_rng(0))
+    ratios = {Composition(s).reduced_formula for s in ranked}
+    assert len(ratios) == 3
+
+
+def test_rank_stoichiometries_large_window_reaches_complex_ratios():
+    from ggen.explorer import ChemistryExplorer
+
+    explorer = ChemistryExplorer.__new__(ChemistryExplorer)
+    stoichs = explorer.enumerate_stoichiometries(
+        ["Fe", "Ti", "Y"], max_atoms=32, min_atoms=21, require_all_elements=True
+    )
+    picked_totals = []
+    for seed in range(20):
+        ranked = rank_stoichiometries(
+            stoichs, max_count=30, rng=np.random.default_rng(seed), min_atoms=21
+        )
+        picked_totals += [
+            sum(Composition(s).reduced_composition.get_el_amt_dict().values())
+            for s in ranked
+        ]
+    # Most picks are formula units that need the large cell themselves.
+    assert np.mean([t >= 21 for t in picked_totals]) > 0.5

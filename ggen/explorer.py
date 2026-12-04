@@ -595,6 +595,8 @@ class ChemistryExplorer:
                 target_total = base_total * z
                 if target_total > max_atoms:
                     break  # No point checking larger Z
+                if target_total < min_atoms:
+                    continue  # A smaller cell of this ratio is outside the window
 
                 # Find a variant with this exact total
                 for stoich in variants:
@@ -2537,6 +2539,7 @@ class ChemistryExplorer:
                 stoichiometries,
                 max_count=max_stoichiometries,
                 rng=np.random.default_rng(self.random_seed),
+                min_atoms=min_atoms,
             )
 
         logger.info(f"Exploring {len(stoichiometries)} stoichiometries")
